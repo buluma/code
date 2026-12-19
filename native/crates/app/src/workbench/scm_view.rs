@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
-use super::input_box_view::{InputId, InputLook, InputView};
+use super::input_box_view::{InputId, InputLook, InputView, WordWrap};
 use super::scm_tree::TreeRow;
 use super::view_panes::{PaneContainer, SCM_CHANGES_VIEW, ViewPane};
 use crate::commands::Outcome;
@@ -98,11 +98,14 @@ struct ScmFrameConfig {
     input_line_height: f32,
     input_min_lines: f32,
     input_max_lines: f32,
+    input_word_wrap: WordWrap,
 }
 
 impl ScmFrameConfig {
-    fn input_content_height(&self, value: &str) -> f32 {
-        let content = value.split('\n').count() as f32 * self.input_line_height + 4.;
+    /// scmInput.ts `SCMInputWidget.getContentHeight`: the value's wrapped rows with the editor's 2px top and bottom
+    /// padding, grown from `scm.inputMinLineCount` lines up to `scm.inputMaxLineCount` (1 and 10, each clamped to 1..50).
+    fn input_content_height(&self, row_count: usize) -> f32 {
+        let content = row_count as f32 * self.input_line_height + 4.;
         // `clamp` of base/common/numbers.ts: the maximum wins over a larger minimum.
         content.max(self.input_min_lines * self.input_line_height + 4.).min(self.input_max_lines * self.input_line_height + 4.)
     }
@@ -803,11 +806,15 @@ impl Workbench {
 
     /// scmInput.ts: an edit of the input box sets the repository's input, which the host hears.
     pub(in crate::workbench) fn edit_scm_input(&mut self, edit: impl FnOnce(&mut InputBox), window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.scm.input.selection;
         edit(&mut self.scm.input);
         let _ = window;
         let Some(handle) = self.scm.focused else { return };
         let Some(provider) = self.scm.model.provider_mut(handle) else { return };
         if provider.input.value == self.scm.input.value {
+            if selection != self.scm.input.selection && self.scm.input_view.reveal_caret() {
+                cx.notify();
+            }
             return;
         }
         let value = self.scm.input.value.clone();
@@ -830,6 +837,9 @@ impl Workbench {
     }
 
     pub(super) fn sync_scm_input_model(&mut self, handle: u64, value: &str, cx: &mut Context<Self>) {
+        if self.scm.focused == Some(handle) {
+            self.scm.input_view.reveal_caret();
+        }
         let Some((scheme, path)) = self.scm.input_models.get(&handle).cloned() else { return };
         self.replace_model_text(&scheme, &path, value.to_string(), true, cx);
     }
@@ -1003,6 +1013,7 @@ impl Workbench {
             input_line_height: self.scm_input_line_height(),
             input_min_lines: lines("scm.inputMinLineCount", 1.),
             input_max_lines: lines("scm.inputMaxLineCount", 10.),
+            input_word_wrap: self.input_word_wrap(InputId::ScmInput),
         }
     }
 
@@ -1011,9 +1022,10 @@ impl Workbench {
     fn push_scm_repository_children(&self, rows: &mut ScmRows, provider: &Provider, repository_count: usize, level: usize, frame: &ScmFrameConfig, window: &Window, cx: &mut Context<Self>) {
         if provider.input.visible {
             // scmViewPane.ts `InputRenderer.getHeight`: the input editor's content height and 10px around it.
-            let height = frame.input_content_height(&provider.input.value) + 10.;
+            let content_height = frame.input_content_height(self.input_row_count(InputId::ScmInput, frame.input_word_wrap, &provider.input.value, window));
+            let height = content_height + 10.;
             if rows.in_view(height) {
-                rows.push(1 + level, false, height, self.scm_input_row(provider, level, window, cx).into_any_element());
+                rows.push(1 + level, false, height, self.scm_input_row(provider, level, content_height, frame, window, cx).into_any_element());
             } else {
                 rows.push_out_of_view(1 + level, false, height);
             }
@@ -1249,23 +1261,13 @@ impl Workbench {
         (self.scm_input_font_size() * 1.5).round()
     }
 
-    /// scmInput.ts `SCMInputWidget.getContentHeight`: the value's lines with the editor's 2px top and bottom padding,
-    /// grown from `scm.inputMinLineCount` lines up to `scm.inputMaxLineCount` (1 and 10, each clamped to 1..50).
-    pub(super) fn scm_input_content_height(&self, value: &str) -> f32 {
-        let line_height = self.scm_input_line_height();
-        let lines = |key: &str, default: f32| self.setting(key).as_f64().map_or(default, |lines| lines.clamp(1., 50.) as f32);
-        let (min, max) = (lines("scm.inputMinLineCount", 1.), lines("scm.inputMaxLineCount", 10.));
-        let content = value.split('\n').count() as f32 * line_height + 4.;
-        // `clamp` of base/common/numbers.ts: the maximum wins over a larger minimum.
-        content.max(min * line_height + 4.).min(max * line_height + 4.)
-    }
-
     /// The input box shows the active repository's input once, then keeps its own state while edited.
     pub(in crate::workbench) fn load_scm_input(&mut self) {
         let shown = self.focused_scm_provider().map(|provider| (provider.handle, provider.input.value.clone()));
         if shown.as_ref().map(|shown| shown.0) != self.scm.shown_input {
             self.scm.shown_input = shown.as_ref().map(|shown| shown.0);
             self.scm.input.set_value(shown.map(|shown| shown.1).unwrap_or_default());
+            self.scm.input_view.reveal_caret();
         }
     }
 
@@ -1283,7 +1285,7 @@ impl Workbench {
     /// and `input.*` colors, and the validation message under it.
     /// One input box edits the focused repository's input; another repository's input shows its value until a click
     /// focuses that repository.
-    fn scm_input_row(&self, provider: &Provider, level: usize, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn scm_input_row(&self, provider: &Provider, level: usize, content_height: f32, frame: &ScmFrameConfig, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let editing = self.scm.focused == Some(provider.handle);
         let focused = editing && self.scm.input_focus.is_focused(window);
         let placeholder = self.scm_input_placeholder(&provider.input.placeholder);
@@ -1297,14 +1299,13 @@ impl Workbench {
         let look = InputLook { password: false, placeholder: Some(placeholder), focused };
         let input = match editing {
             true => self.input_text(InputId::ScmInput, look, cx).into_any_element(),
-            // Another repository's input editor shows its placeholder or all of its lines, as the focused one does,
-            // from its 2px top padding.
+            // shortcut: another repository's input is a preview until clicked; it clips overflow without scrolling.
             false => {
-                let line_height = px(self.scm_input_line_height());
+                let line_height = px(frame.input_line_height);
                 let line = |text: String| div().h(line_height).flex().items_center().whitespace_nowrap().child(text);
                 let lines: Vec<_> = match provider.input.value.is_empty() {
                     true => vec![line(look.placeholder.unwrap_or_default()).text_color(self.color("input.placeholderForeground"))],
-                    false => provider.input.value.split('\n').map(|text| line(text.to_string())).collect(),
+                    false => self.input_rows(InputId::ScmInput, frame.input_word_wrap, &provider.input.value, window).into_iter().map(|text| line(text.to_string())).collect(),
                 };
                 div().size_full().overflow_hidden().pt(px(2.)).flex().flex_col().children(lines).into_any_element()
             }
@@ -1316,7 +1317,7 @@ impl Workbench {
         let field = div()
             .debug_selector(move || format!("scm-input-field-{handle}"))
             // The editor's content height inside the 1px border.
-            .h(px(self.scm_input_content_height(&provider.input.value) + 2.))
+            .h(px(content_height + 2.))
             .px(px(6.))
             // scmInput.ts sets the editor's `fontSize` from `scm.inputFontSize`, with the line height.
             .text_size(px(self.scm_input_font_size()))
