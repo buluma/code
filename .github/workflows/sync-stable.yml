@@ -1,0 +1,55 @@
+name: Sync stable RSCode
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: fork-stable-sync
+
+jobs:
+  sync:
+    if: github.repository == 'buluma/code' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Merge the stable release and dispatch checks on the merged revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream=repos/rokartur/rscode
+          fork=repos/buluma/code
+          tag=$(gh api "$upstream/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          release=$(gh api "$upstream/commits/refs/tags/$tag" --jq .sha)
+          [[ "$release" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          head=$(gh api "$fork/commits/main" --jq .sha)
+          message="Merge rokartur/rscode stable $tag ($release)"
+          ahead=$(gh api "$fork/compare/$head...$release" --jq .ahead_by)
+          if [[ "$ahead" == 0 ]]; then
+            echo "$tag is already in main"
+            # Recover an interrupted dispatch without rebuilding unrelated changes.
+            current_message=$(gh api "$fork/commits/$head" --jq .commit.message)
+            [[ "$current_message" == "$message" ]] || exit 0
+          else
+            [[ "$ahead" =~ ^[1-9][0-9]*$ ]] || exit 1
+            # The merge API fails on conflicts and never force-pushes the fork.
+            head=$(gh api "$fork/merges" -f base=main -f head="$release" -f commit_message="$message" --jq .sha)
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          fi
+          # A push made with GITHUB_TOKEN does not trigger push workflows.
+          for workflow in ci.yml macos-preview.yml; do
+            endpoint="$fork/actions/workflows/$workflow"
+            state=$(gh api "$endpoint/runs?branch=main&event=workflow_dispatch&head_sha=$head&per_page=1" --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+            if [[ "$state" == missing || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$state" =~ ^(cancelled|failure|timed_out)$ ) ]]; then
+              [[ "$(gh api "$fork/commits/main" --jq .sha)" == "$head" ]] || exit 1
+              gh api "$endpoint/dispatches" -f ref=main
+            fi
+          done
