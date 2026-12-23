@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
     steps:
       - name: Merge the stable release and dispatch checks on the merged revision
         shell: bash
@@ -41,7 +42,10 @@ jobs:
           else
             [[ "$ahead" =~ ^[1-9][0-9]*$ ]] || exit 1
             # The merge API fails on conflicts and never force-pushes the fork.
-            head=$(gh api "$fork/merges" -f base=main -f head="$release" -f commit_message="$message" --jq .sha)
+            merge() { gh api "$fork/merges" -f base=main -f head="$release" -f commit_message="$message" --jq .sha; }
+            # GITHUB_TOKEN may not merge a release that changes workflow files (403). Only then use SYNC_TOKEN,
+            # a fine-grained token with Contents and Workflows write: its push also starts the push workflows.
+            head=$(merge) || head=$(GH_TOKEN="$SYNC_TOKEN" merge)
             [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
           fi
           # A push made with GITHUB_TOKEN does not trigger push workflows.
