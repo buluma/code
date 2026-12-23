@@ -36,15 +36,16 @@ pub struct Viewport {
     pub top_whitespace: f32,
     /// editorOptions.ts `stopRenderingLineAfter`, `None` for -1.
     pub stop_rendering_line_after: Option<usize>,
-    pub scroll_beyond_last_line: bool,
     /// `layoutInfo.verticalScrollbarWidth` and `horizontalScrollbarHeight`: the editor's `editor.scrollbar` sizes.
     pub vertical_scrollbar_width: f32,
     pub horizontal_scrollbar_height: f32,
+    /// `editor.scrollBeyondLastLine` for this editor (with language overrides); special editors force it off.
+    pub scroll_beyond_last_line: bool,
 }
 
 impl Default for Viewport {
     fn default() -> Self {
-        Viewport { width: 0., height: 0., char_width: 0., line_height: LINE_HEIGHT, sticky_scroll_lines: 0, top_whitespace: 0., stop_rendering_line_after: None, scroll_beyond_last_line: true, vertical_scrollbar_width: VERTICAL_SCROLLBAR_WIDTH, horizontal_scrollbar_height: HORIZONTAL_SCROLLBAR_HEIGHT }
+        Viewport { width: 0., height: 0., char_width: 0., line_height: LINE_HEIGHT, sticky_scroll_lines: 0, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: VERTICAL_SCROLLBAR_WIDTH, horizontal_scrollbar_height: HORIZONTAL_SCROLLBAR_HEIGHT, scroll_beyond_last_line: true }
     }
 }
 
@@ -72,12 +73,20 @@ pub enum VerticalReveal {
 }
 
 impl OpenEditor {
+    /// Whether the editor's widget sets `scrollBeyondLastLine` false whatever the setting: walkThroughPart.ts
+    /// `getEditorOptions`, simpleCommentEditor.ts, referencesWidget.ts, testResultsOutput.ts and cellEditorOptions.ts.
+    /// The one list `scroll_height` and the workbench's `scroll_beyond_last_line` (overview ruler, minimap) share.
+    pub fn forces_scroll_beyond_off(&self) -> bool {
+        self.peek_preview.is_some() || matches!(self.document().scheme.as_str(), crate::workbench::walkthrough_part::SNIPPET_SCHEME | crate::workbench::comments::INPUT_SCHEME | crate::testing::TEST_DATA_SCHEME | crate::notebook::CELL_SCHEME)
+    }
+
     /// `_getContentHeight` with `scrollBeyondLastLine`, at least the viewport.
     pub fn scroll_height(&self, viewport: Viewport) -> f32 {
         let lines = self.line_top(self.view_line_count(), viewport);
-        // walkThroughPart.ts `getEditorOptions`, simpleCommentEditor.ts, referencesWidget.ts, testResultsOutput.ts and cellEditorOptions.ts set scrollBeyondLastLine false.
-        if !viewport.scroll_beyond_last_line || self.peek_preview.is_some() || matches!(self.document().scheme.as_str(), crate::workbench::walkthrough_part::SNIPPET_SCHEME | crate::workbench::comments::INPUT_SCHEME | crate::testing::TEST_DATA_SCHEME | crate::notebook::CELL_SCHEME) {
-            return viewport.height.max(lines);
+        if !viewport.scroll_beyond_last_line || self.forces_scroll_beyond_off() {
+            // viewLayout.ts: without scrollBeyondLastLine, add the horizontal scrollbar when it is shown.
+            let horizontal = if self.scroll_width(viewport) > viewport.width { viewport.horizontal_scrollbar_height } else { 0. };
+            return viewport.height.max(lines + horizontal);
         }
         viewport.height.max(lines + (viewport.height - viewport.line_height).max(0.))
     }
@@ -260,13 +269,15 @@ impl OpenEditor {
 
     /// `_computeScrollLeftToReveal` over one-line ranges: 30px of room before the box and 15px after it.
     fn reveal_columns(&mut self, ranges: &[(Position, Position)], selections: bool, viewport: Viewport) {
-        let tab_size = self.document().indentation.tab_size;
         let x = |position: Position| {
-            let text = &self.document().lines[position.line];
-            let x = match super::line_overflow(text, viewport.stop_rendering_line_after) {
+            let overflow = {
+                let document = self.document();
+                super::line_overflow(&document.lines[position.line], viewport.stop_rendering_line_after)
+            };
+            let x = match overflow {
                 // Past the cut the position is the end of the "Show more" span.
                 _ if self.wraps() => self.segment_visible_column(self.segment(self.position_view_line(position, false)), position.column) * viewport.char_width,
-                Some((limit, _, label)) if position.column > limit => super::column_x(text, limit, tab_size) * viewport.char_width + super::show_more_width(&label, viewport.char_width),
+                Some((limit, _, label)) if position.column > limit => self.column_x_of(position.line, limit) * viewport.char_width + super::show_more_width(&label, viewport.char_width),
                 _ => self.line_layout(position.line).x(position.column) * viewport.char_width,
             };
             x.round()
@@ -398,7 +409,7 @@ mod tests {
         assert_eq!(editor.view_lines_of(4, 4), (0, 0));
     }
 
-    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, scroll_beyond_last_line: true, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12. };
+    const VIEWPORT: Viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: LINE_HEIGHT, sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
 
     #[test]
     fn scrolls_past_the_last_line_by_one_viewport_less_one_line() {
@@ -412,18 +423,23 @@ mod tests {
     }
 
     #[test]
-    fn disabling_scroll_beyond_last_line_keeps_the_last_line_at_the_viewport_bottom() {
-        let viewport = Viewport { scroll_beyond_last_line: false, ..VIEWPORT };
+    fn with_scroll_beyond_last_line_off_stops_at_the_last_line() {
         let mut editor = editor_with(&"x\n".repeat(99));
+        let viewport = Viewport { scroll_beyond_last_line: false, ..VIEWPORT };
+        assert_eq!(editor.scroll_height(viewport), 100. * 18.);
         editor.set_scroll(1e9, 0., viewport);
-        assert_eq!(editor.scroll_height(viewport), 100. * LINE_HEIGHT);
-        assert_eq!(editor.scroll.top, 100. * LINE_HEIGHT - viewport.height);
+        assert_eq!(editor.scroll.top, 100. * 18. - 360.);
         assert_eq!(editor.visible_lines(viewport), 80..100);
+    }
 
-        let mut short = editor_with("one\ntwo");
-        short.set_scroll(1e9, 0., viewport);
-        assert!(!short.vertical_scrollbar(viewport).needed);
-        assert_eq!(short.scroll.top, 0.);
+    #[test]
+    fn with_scroll_beyond_last_line_off_leaves_room_for_the_horizontal_scrollbar() {
+        let mut editor = editor_with(&"x\n".repeat(99));
+        editor.saw_line_width(500.);
+        let viewport = Viewport { scroll_beyond_last_line: false, ..VIEWPORT };
+        assert_eq!(editor.scroll_height(viewport), 100. * 18. + 12.);
+        editor.set_scroll(1e9, 0., viewport);
+        assert_eq!(editor.scroll.top, 100. * 18. + 12. - 360.);
     }
 
     #[test]
